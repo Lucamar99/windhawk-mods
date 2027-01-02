@@ -3,7 +3,7 @@
 // @name            Desktop App Groups Liquid
 // @description     Lightweight, stutter-free desktop icon groups with a real Liquid Glass popup: drag one icon onto another to group them
 // @description:it-IT  Gruppi di icone desktop leggeri e senza scatti, con popup Liquid Glass vero: trascina un'icona sull'altra per raggrupparle
-// @version         1.0.0
+// @version         1.0.1
 // @author          Lucamar99
 // @github          https://github.com/Lucamar99
 // @homepage        https://github.com/Lucamar99/desktop-app-groups-liquid
@@ -3672,7 +3672,8 @@ public:
     // colour for every coverage value, rows outside the canvas/clip are
     // skipped up front, and the fade strength is worked out once per row
     // instead of once per pixel. Same result as before.
-    void BlendMask(const TextMask& mask, int left, int top, COLORREF color) {
+    void BlendMask(const TextMask& mask, int left, int top, COLORREF color,
+                   float opacity = 1.0f) {
         int firstX = std::max(0, left);
         int lastX = std::min(m_width, left + mask.width);
         int firstY = std::max(0, top);
@@ -3686,7 +3687,8 @@ public:
         }
         Pixel byCoverage[256];
         for (int coverage = 0; coverage < 256; coverage++) {
-            byCoverage[coverage] = Premultiplied(color, coverage);
+            byCoverage[coverage] =
+                Premultiplied(color, (int)std::lround(coverage * opacity));
         }
         for (int y = firstY; y < lastY; y++) {
             float strength = m_clipped ? RowStrength(y) : 1.0f;
@@ -6616,32 +6618,42 @@ std::vector<Pixel> RenderLiquidPixels(const Pixel* sharp, int bw, int bh,
             float fg = keep * contrast * sat * g + base + addG + specular - shadow;
             float fb = keep * contrast * sat * b + base + addB + specular - shadow;
             // Clear-centre mode: alpha ramps from the see-through
-            // centre to the opaque rim. The colour is NOT
-            // blended towards the dimming colour any more -- that
-            // pulled the whole transition band towards near-black
-            // (dark mode) while alpha rose, painting the dark
-            // rectangular frame seen around the live centre.
-            // Premultiplication already mixes with the live
-            // background; the rim colour stays the refracted
-            // capture, brightened a touch to match the centre,
-            // and the ramp is wider (0 -> 0.85 of the rim) so the
-            // inner boundary of the band disappears.
+            // centre to the opaque rim. Not blending the colour
+            // towards the dimming colour left a step at the inner
+            // edge of the band (rim = 0): the centre pixel is
+            // dimming colour at centerAlpha, the first band pixel
+            // was the bright captured backdrop at the same alpha.
+            // Invisible over a dark wallpaper (small alpha, dark
+            // capture), it became a hard-edged inner rectangle
+            // over a bright one, square-cornered because the
+            // corner radius is smaller than rimWidth. 1.0.1
+            // interpolates the two PREMULTIPLIED layers -- centre
+            // dimming layer and opaque rim -- which is continuous
+            // at both ends and monotonic in between: the dark
+            // contribution (1-smooth)*centerAlpha only ever
+            // shrinks, so no dark frame comes back.
             float alpha = 1.0f;
+            float premultR = std::clamp(fr, 0.0f, 255.0f);
+            float premultG = std::clamp(fg, 0.0f, 255.0f);
+            float premultB = std::clamp(fb, 0.0f, 255.0f);
             if (centerAlpha > 0) {
                 float t = std::clamp(rim / 0.85f, 0.0f, 1.0f);
                 float smooth = t * t * (3 - 2 * t);
                 alpha = centerAlpha + (1.0f - centerAlpha) * smooth;
                 float rimLift = 1.0f + 0.10f * smooth;
-                fr *= rimLift;
-                fg *= rimLift;
-                fb *= rimLift;
+                float centreWeight = (1.0f - smooth) * centerAlpha;
+                premultR = centreWeight * centerR +
+                           smooth * std::clamp(fr * rimLift, 0.0f, 255.0f);
+                premultG = centreWeight * centerG +
+                           smooth * std::clamp(fg * rimLift, 0.0f, 255.0f);
+                premultB = centreWeight * centerB +
+                           smooth * std::clamp(fb * rimLift, 0.0f, 255.0f);
             }
-            float premultiply = coverage * alpha;
-            auto finish = [&](float value) {
-                return (BYTE)std::lround(std::clamp(value, 0.0f, 255.0f) * premultiply);
+            auto finish = [&](float premultiplied) {
+                return (BYTE)std::lround(premultiplied * coverage);
             };
-            row[x] = {finish(fb), finish(fg), finish(fr),
-                      (BYTE)std::lround(premultiply * 255)};
+            row[x] = {finish(premultB), finish(premultG), finish(premultR),
+                      (BYTE)std::lround(coverage * alpha * 255)};
         }
     }
     return out;
@@ -6727,11 +6739,19 @@ const IconCanvas* LiquidBackground(LiquidBackdrop& backdrop,
     // clear centre (Apple Clear variant + adaptive
     // dimming): nothing under the window centre, only this dimming
     // layer in the canvas, so the real background shows through
-    // sharp and live and the glass is defined by its rim. Dark
-    // mode (white text): ~0.06 over a dark backdrop, rising to
-    // ~0.30 over a bright one (Apple's ~35% dimming for Clear).
-    // Light mode (dark text) mirrors it with a light veil. Busy
-    // backdrops dim a little more; popupOpacity stays the user's
+    // sharp and live and the glass is defined by its rim.
+    // 1.0.1: the dimming is now only a whisper. At the old
+    // strength (up to ~0.30 over a bright backdrop, Apple's ~35%
+    // Clear dimming) the centre read as a grey panel laid over
+    // the wallpaper -- a visible tone step against the desktop
+    // outside: no colour break inside the popup, the centre
+    // must be continuous with the wallpaper, only the refracting
+    // rim and its specular may show. So the popup centre tops
+    // out around 0.04 (a few percent of tone, not a panel) and
+    // text readability over bright areas comes from a soft text
+    // shadow instead (BlendMaskWithShadow), like desktop icon
+    // labels. Light mode mirrors it with a light veil. Busy
+    // backdrops dim a touch more; popupOpacity stays the user's
     // lever, scaled gently around its default.
     float centerAlpha = 0.0f;
     float centerR = 0, centerG = 0, centerB = 0;
@@ -6739,25 +6759,26 @@ const IconCanvas* LiquidBackground(LiquidBackdrop& backdrop,
         float lum = backdrop.averageLuminance;
         if (g_popup.dark) {
             float t = std::clamp((lum - 0.35f) / 0.55f, 0.0f, 1.0f);
-            centerAlpha = 0.06f + 0.24f * t * t * (3 - 2 * t);
+            centerAlpha = 0.015f + 0.025f * t * t * (3 - 2 * t);
             centerR = 10.0f;
             centerG = 12.0f;
             centerB = 18.0f;
         } else {
             float t = std::clamp((0.55f - lum) / 0.50f, 0.0f, 1.0f);
-            centerAlpha = 0.08f + 0.22f * t * t * (3 - 2 * t);
+            centerAlpha = 0.015f + 0.025f * t * t * (3 - 2 * t);
             centerR = 248.0f;
             centerG = 250.0f;
             centerB = 252.0f;
         }
-        centerAlpha += backdrop.busy * 0.05f;
+        centerAlpha += backdrop.busy * 0.01f;
         centerAlpha *= std::clamp(g_settings.popupOpacity / 60.0f, 0.5f, 1.5f);
-        centerAlpha = std::clamp(centerAlpha, 0.03f, 0.35f);
+        centerAlpha = std::clamp(centerAlpha, 0.01f, 0.055f);
         if (surface == 2) {
-            // search: medium text over the live centre, so
-            // dim noticeably more than the popup, less than the
-            // panel's Regular frost.
-            centerAlpha = std::clamp(centerAlpha + 0.16f, 0.22f, 0.45f);
+            // Search: medium text over the live centre, so a
+            // little more dimming than the popup (plus the same
+            // text shadow), still far from a panel; the settings
+            // panel keeps its Regular frost below.
+            centerAlpha = std::clamp(centerAlpha + 0.04f, 0.06f, 0.10f);
         }
         if (surface == 1) {
             // Regular panel (Apple: popovers/alerts with a
@@ -6865,6 +6886,24 @@ const IconCanvas* LiquidBackground(LiquidBackdrop& backdrop,
 bool LiquidRefractionActive(const LiquidBackdrop& backdrop) {
     return g_settings.popupTheme == PopupTheme::Liquid && !g_popup.highContrast &&
            backdrop.valid;
+}
+
+// Text over the clear centre gets a soft shadow instead of a
+// dimming panel (see LiquidBackground): two offset copies of the
+// same mask at low opacity, like desktop icon labels, so white
+// text stays readable over a bright wallpaper while the centre
+// tone stays continuous with the desktop. Only used on the Liquid
+// clear centre; every other surface draws text exactly as before.
+void BlendMaskWithShadow(IconCanvas& canvas, const TextMask& mask, int left,
+                         int top, COLORREF color, bool shadow) {
+    if (shadow) {
+        COLORREF shadowColor = g_popup.dark ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        float strength = g_popup.dark ? 0.45f : 0.55f;
+        canvas.BlendMask(mask, left + Px(1), top + Px(1), shadowColor,
+                         strength * 0.55f);
+        canvas.BlendMask(mask, left, top + Px(1), shadowColor, strength);
+    }
+    canvas.BlendMask(mask, left, top, color);
 }
 
 // Paints a window's themed background into its canvas:
@@ -7420,6 +7459,10 @@ void PreloadVisiblePopupItems() {
 // name beside it, and its size or "Folder" on the right.
 void DrawPopupApp(IconCanvas& canvas, PopupItem& item, const RECT& cell,
                   COLORREF fillColor, float fillOpacity, const PopupColors& colors) {
+    // Labels over the Liquid clear centre carry a soft
+    // shadow instead of relying on centre dimming.
+    bool liquidClear = colors.theme == (int)PopupTheme::Liquid && g_popup.glass &&
+                       LiquidRefractionActive(g_popupBackdrop);
     if (fillOpacity > 0) {
         // themed hovers (glass/neon/gradient) get a rim in
         // the same colour family; classic themes have no border opacity
@@ -7449,10 +7492,12 @@ void DrawPopupApp(IconCanvas& canvas, PopupItem& item, const RECT& cell,
         int detailWidth = item.detail.empty() ? 0 : Px(76);
         RECT label = {iconLeft + iconPixels + Px(10), cell.top,
                       cell.right - Px(10) - detailWidth, cell.bottom};
-        canvas.BlendMask(item.labelMask, label.left, label.top, colors.text);
+        BlendMaskWithShadow(canvas, item.labelMask, label.left, label.top,
+                            colors.text, liquidClear);
         if (detailWidth > 0) {
             RECT detail = {label.right, cell.top, cell.right - Px(10), cell.bottom};
-            canvas.BlendMask(item.detailMask, detail.left, detail.top, colors.dimText);
+            BlendMaskWithShadow(canvas, item.detailMask, detail.left, detail.top,
+                                colors.dimText, liquidClear);
         }
         return;
     }
@@ -7466,7 +7511,8 @@ void DrawPopupApp(IconCanvas& canvas, PopupItem& item, const RECT& cell,
     RECT label = {cell.left + Px(4),
                   cell.top + Px(IconTop()) + iconPixels + Px(Layout::labelGap),
                   cell.right - Px(4), cell.bottom - Px(4)};
-    canvas.BlendMask(item.labelMask, label.left, label.top, colors.text);
+    BlendMaskWithShadow(canvas, item.labelMask, label.left, label.top, colors.text,
+                        liquidClear);
 }
 
 // Where the lifted app is drawn while rearranging: under the mouse, held at
@@ -7716,6 +7762,10 @@ IconCanvas RenderPopupCanvas(const PopupColors& colors, bool panelOpen) {
     if (colors.theme == (int)PopupTheme::Liquid && !g_popup.highContrast) {
         DrawLiquidGlow(canvas);  // Illumination under the contents.
     }
+    // Title/symbols over the clear centre get the same
+    // soft shadow as the app labels.
+    bool liquidClear = colors.theme == (int)PopupTheme::Liquid && g_popup.glass &&
+                       LiquidRefractionActive(g_popupBackdrop);
 
     // Title: the group's name. Hovering shows a highlight and a pencil, to
     // hint that you can click to rename. While renaming, the text box sits on
@@ -7749,16 +7799,17 @@ IconCanvas RenderPopupCanvas(const PopupColors& colors, bool panelOpen) {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             g_popup.titleMaskText = g_popup.title;
         }
-        canvas.BlendMask(g_popup.titleMask, text.left, text.top, colors.text);
+        BlendMaskWithShadow(canvas, g_popup.titleMask, text.left, text.top,
+                            colors.text, liquidClear);
 
         if (g_popup.titleHovered) {
             RECT pencil = {titleRect.right - Px(32), titleRect.top, titleRect.right - Px(8),
                            titleRect.bottom};
-            canvas.BlendMask(CachedTextMask(g_popup.symbolFont, L"\xE70F",
+            BlendMaskWithShadow(canvas, CachedTextMask(g_popup.symbolFont, L"\xE70F",
                                             pencil.right - pencil.left,
                                             pencil.bottom - pencil.top,
                                             DT_CENTER | DT_VCENTER | DT_SINGLELINE),
-                             pencil.left, pencil.top, colors.dimText);
+                             pencil.left, pencil.top, colors.dimText, liquidClear);
         }
     }
 
@@ -7770,11 +7821,12 @@ IconCanvas RenderPopupCanvas(const PopupColors& colors, bool panelOpen) {
         canvas.FillRoundedRect((float)gear.left, (float)gear.top, (float)gear.right,
                                (float)gear.bottom, (float)Px(6), colors.shade, strength);
     }
-    canvas.BlendMask(CachedTextMask(g_popup.symbolFont, L"\xE713", gear.right - gear.left,
+    BlendMaskWithShadow(canvas, CachedTextMask(g_popup.symbolFont, L"\xE713", gear.right - gear.left,
                                     gear.bottom - gear.top,
                                     DT_CENTER | DT_VCENTER | DT_SINGLELINE),
                      gear.left, gear.top,
-                     (g_popup.gearHovered || panelOpen) ? colors.text : colors.dimText);
+                     (g_popup.gearHovered || panelOpen) ? colors.text : colors.dimText,
+                     liquidClear);
 
     // The "open in File Explorer" button: an open folder symbol.
     RECT openButton = PopupOpenRect(fullWidth);
@@ -7784,22 +7836,22 @@ IconCanvas RenderPopupCanvas(const PopupColors& colors, bool panelOpen) {
                                colors.shade,
                                g_popup.openPressed ? colors.pressedOpacity : colors.hoverOpacity);
     }
-    canvas.BlendMask(CachedTextMask(g_popup.symbolFont, L"\xE838",
+    BlendMaskWithShadow(canvas, CachedTextMask(g_popup.symbolFont, L"\xE838",
                                     openButton.right - openButton.left,
                                     openButton.bottom - openButton.top,
                                     DT_CENTER | DT_VCENTER | DT_SINGLELINE),
                      openButton.left, openButton.top,
-                     g_popup.openHovered ? colors.text : colors.dimText);
+                     g_popup.openHovered ? colors.text : colors.dimText, liquidClear);
 
     if (g_popup.items.empty()) {
         RECT message = {0, ContentTop(), fullWidth, ContentTop() + g_popup.viewportHeight};
-        canvas.BlendMask(CachedTextMask(g_popup.labelFont,
+        BlendMaskWithShadow(canvas, CachedTextMask(g_popup.labelFont,
                                         Tr(g_popup.isGroup ? Text::GroupEmpty
                                                            : Text::FolderEmpty),
                                         message.right - message.left,
                                         message.bottom - message.top,
                                         DT_CENTER | DT_VCENTER | DT_SINGLELINE),
-                         message.left, message.top, colors.dimText);
+                         message.left, message.top, colors.dimText, liquidClear);
     }
 
     // Each app, drawn where it currently is, moved up by the scroll
@@ -11001,6 +11053,9 @@ void PaintSearch(HWND window, HDC screen) {
     PopupColors colors = GetPopupColors();
     IconCanvas canvas(client.right, client.bottom);
     DrawThemeBackground(canvas, colors, g_search.glass, &g_searchBackdrop, 2);
+    // Same clear-centre text shadow as the popup.
+    bool liquidClear = colors.theme == (int)PopupTheme::Liquid && g_search.glass &&
+                       LiquidRefractionActive(g_searchBackdrop);
 
     // The search field.
     RECT field = {Px(16), Px(16), client.right - Px(16), Px(16) + Px(48)};
@@ -11036,18 +11091,18 @@ void PaintSearch(HWND window, HDC screen) {
                              ? Tr2(L"Recent", L"Recenti")
                              : std::to_wstring(g_search.results.size()) +
                                    Tr2(L" results", L" risultati");
-    canvas.BlendMask(CachedTextMask(g_popup.labelFont, label, client.right - Px(32), Px(28),
+    BlendMaskWithShadow(canvas, CachedTextMask(g_popup.labelFont, label, client.right - Px(32), Px(28),
                                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX),
-                     Px(16), Px(16) + Px(48), colors.dimText);
+                     Px(16), Px(16) + Px(48), colors.dimText, liquidClear);
 
     if (g_search.results.empty()) {
         RECT message = {0, Px(92), client.right, Px(92) + Px(48)};
-        canvas.BlendMask(CachedTextMask(g_popup.labelFont,
+        BlendMaskWithShadow(canvas, CachedTextMask(g_popup.labelFont,
                                         Tr2(L"No app found", L"Nessuna app trovata"),
                                         message.right - message.left,
                                         message.bottom - message.top,
                                         DT_CENTER | DT_VCENTER | DT_SINGLELINE),
-                         message.left, message.top, colors.dimText);
+                         message.left, message.top, colors.dimText, liquidClear);
     }
 
     int visible = std::min(kSearchVisibleRows,
@@ -11074,27 +11129,27 @@ void PaintSearch(HWND window, HDC screen) {
                          rect.top + (rect.bottom - rect.top - Px(32)) / 2);
         int nameLeft = rect.left + Px(54);
         int groupWidth = Px(150);
-        canvas.BlendMask(CachedTextMask(g_popup.labelFont, entry.name,
+        BlendMaskWithShadow(canvas, CachedTextMask(g_popup.labelFont, entry.name,
                                         rect.right - groupWidth - nameLeft - Px(8),
                                         rect.bottom - rect.top,
                                         DT_LEFT | DT_VCENTER | DT_SINGLELINE |
                                             DT_END_ELLIPSIS | DT_NOPREFIX),
-                         nameLeft, rect.top, colors.text);
-        canvas.BlendMask(CachedTextMask(g_popup.labelFont, entry.group, groupWidth - Px(12),
+                         nameLeft, rect.top, colors.text, liquidClear);
+        BlendMaskWithShadow(canvas, CachedTextMask(g_popup.labelFont, entry.group, groupWidth - Px(12),
                                         rect.bottom - rect.top,
                                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE |
                                             DT_END_ELLIPSIS | DT_NOPREFIX),
-                         rect.right - groupWidth, rect.top, colors.dimText);
+                         rect.right - groupWidth, rect.top, colors.dimText, liquidClear);
     }
 
     // Footer hint.
-    canvas.BlendMask(
-        CachedTextMask(g_popup.labelFont,
+    BlendMaskWithShadow(
+        canvas, CachedTextMask(g_popup.labelFont,
                        Tr2(L"Enter opens - Esc closes - arrows move",
                            L"Invio apre - Esc chiude - frecce per scorrere"),
                        client.right - Px(32), Px(30),
                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX),
-        Px(16), client.bottom - Px(12) - Px(30), colors.dimText);
+        Px(16), client.bottom - Px(12) - Px(30), colors.dimText, liquidClear);
 
     PresentPixels(screen, canvas.Pixels().data(), client.right, client.bottom, g_searchDib,
                   client.right, client.bottom);
